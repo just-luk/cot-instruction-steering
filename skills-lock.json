@@ -1,0 +1,33 @@
+{
+  "skills": {
+    "ndif": {
+      "commit": "fb71ca667ec91e37a58e677e8010a54e33ccd9d4",
+      "computedHash": "718a38d3d20b01771679cd71fbc65aa6b3e839a2ee53c40730b06fc88d80afbe",
+      "skillPath": "plugins/ndif/skills/ndif/SKILL.md",
+      "source": "ndif-team/skills",
+      "sourceType": "github"
+    },
+    "nnsight": {
+      "commit": "fb71ca667ec91e37a58e677e8010a54e33ccd9d4",
+      "computedHash": "fb3930f7d373896fc42b4d437c220fa590ff02a6870ae04583b525853732da77",
+      "skillPath": "plugins/nnsight/skills/nnsight/SKILL.md",
+      "source": "ndif-team/skills",
+      "sourceType": "github"
+    },
+    "nnspec": {
+      "commit": "fb71ca667ec91e37a58e677e8010a54e33ccd9d4",
+      "computedHash": "367f71ddeae4003d6f76e19436b771ba3878f6fd1028fb6b12f5819a16696af5",
+      "skillPath": "plugins/nnspec/skills/nnspec/SKILL.md",
+      "source": "ndif-team/skills",
+      "sourceType": "github"
+    },
+    "nnterp": {
+      "commit": "fb71ca667ec91e37a58e677e8010a54e33ccd9d4",
+      "computedHash": "bf4682392e8cb923afd959748fa420d7ab37e19378094016a4cd724b483c940b",
+      "skillPath": "plugins/nnterp/skills/nnterp/SKILL.md",
+      "source": "ndif-team/skills",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}

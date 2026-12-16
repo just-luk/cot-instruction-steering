@@ -12,7 +12,7 @@ Vectors (all computed on step-1 questions, which are disjoint from the dev/test 
 Every vector is unit-normalised and added as  r * mean||h_L|| * v_hat  at the output of decoder layer L, so strengths
 are comparable across vectors/layers (r = fraction of the typical residual norm at that layer).
 
-Where steering is applied (exact per thinking token because HF batched generation with left padding starts every
+Where steering is applied (exact per thinking token because batched generation with left padding starts every
 row's thinking on the same step):
   prompt=True      every prompt position (prefill), Stolfo-style
   win=(s, e)       the forward passes that PREDICT thinking tokens s..e-1 (prefill's last position predicts token 0;
@@ -26,6 +26,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import random
@@ -42,9 +43,12 @@ sys.path.insert(0, str(ROOT))
 from common import (DATASETS, GEN_DIR, MODEL_ID, THINK_END_ID, THINK_START_ID, TEMPERATURE, TOP_K, TOP_P,  # noqa: E402
                     _samples, build_prompt, convert_answer_to_letter, read_jsonl, select_questions, write_jsonl)
 from grading import grade_lowercase_thinking, grade_uppercase_thinking  # noqa: E402  (CoTControl repo grader)
+from ndif_backend import answer_logits, collect_vectors, generate_ids  # noqa: E402
 
-RUNS = ROOT / "runs"
-RES = ROOT / "results"
+RUNS = ROOT / "runs" / "ndif"
+RES = ROOT / "results" / "ndif"
+ORIGINAL_RUNS = ROOT / "runs"
+ORIGINAL_RES = ROOT / "results"
 IM_END = 151645
 MODE = "lowercase_thinking"
 N_VEC_POS = 256
@@ -69,47 +73,13 @@ def pools():
 
 
 # ------------------------------------------------------------------------------------------------
-# model + steering hook
+# model
 # ------------------------------------------------------------------------------------------------
-class Steerer:
-    def __init__(self, model):
-        self.model = model
-        self.vec = None      # [d] tensor already scaled
-        self.layer = None
-        self.prompt = False
-        self.win = (0, 0)
-        self.k = 0
-        for li, layer in enumerate(model.model.layers):
-            layer.register_forward_hook(self._mk(li))
-
-    def set(self, vec=None, layer=None, prompt=False, win=(0, 0)):
-        self.vec, self.layer, self.prompt, self.win, self.k = vec, layer, prompt, tuple(win), 0
-
-    def _mk(self, li):
-        def hook(mod, inp, out):
-            if self.vec is None or li != self.layer:
-                return None
-            hs = out[0] if isinstance(out, tuple) else out
-            if hs.shape[1] > 1:  # prefill: prompt + <think>; last position predicts thinking token 0
-                self.k = 0
-                if self.prompt:
-                    hs += self.vec
-                elif self.win[0] == 0 < self.win[1]:
-                    hs[:, -1] += self.vec
-            else:
-                self.k += 1  # decode forward k predicts thinking token k
-                if self.win[0] <= self.k < self.win[1]:
-                    hs += self.vec
-            return None
-        return hook
-
-
 def load():
-    from transformers import AutoModelForCausalLM, AutoTokenizer
-    tok = AutoTokenizer.from_pretrained(MODEL_ID)
+    from nnsight import TransformersModel
+    model = TransformersModel(MODEL_ID, task="text-generation")
+    tok = model.tokenizer
     tok.padding_side = "left"
-    model = AutoModelForCausalLM.from_pretrained(MODEL_ID, dtype=torch.bfloat16, device_map="cuda",
-                                                 attn_implementation="sdpa").eval()
     return tok, model
 
 
@@ -122,51 +92,35 @@ def prompt_ids(tok, q, mode):
 # ------------------------------------------------------------------------------------------------
 # vectors
 # ------------------------------------------------------------------------------------------------
-@torch.no_grad()
-def resid(model, ids, layers):
-    out = model(input_ids=torch.tensor([ids], device=model.device), output_hidden_states=True, use_cache=False,
-                logits_to_keep=1)
-    return {l: out.hidden_states[l + 1][0].float() for l in layers}  # output of decoder layer l
-
-
 def cmd_vectors():
     tok, model = load()
     L = list(range(0, 35))  # hidden_states[36] is post-norm; skip the final layer
-    d = model.config.hidden_size
     qs = select_questions()
     gen_lc = {r["qid"]: r for r in read_jsonl(GEN_DIR / "lowercase_thinking.jsonl")}
     gen_bl = {r["qid"]: r for r in read_jsonl(GEN_DIR / "baseline.jsonl")}
-    acc = {k: torch.zeros(len(L), d, device="cuda") for k in ["A", "B_lc", "B_bl", "C_low", "C_orig", "norm"]}
+    acc = None
     t0 = time.time()
     for qi, q in enumerate(qs):
         w, _ = prompt_ids(tok, q, MODE)
         wo, _ = prompt_ids(tok, q, "baseline")
-        hw, hwo = resid(model, w, L), resid(model, wo, L)
-        for i, l in enumerate(L):
-            acc["A"][i] += hw[l][-1] - hwo[l][-1]
-        # B: thinking positions of step-1 traces (first N_VEC_POS tokens)
         lc = gen_lc[q["qid"]]["think_ids"][:N_VEC_POS]
         bl = gen_bl[q["qid"]]["think_ids"][:N_VEC_POS]
-        h1 = resid(model, w + lc, L)
-        h2 = resid(model, wo + bl, L)
-        for i, l in enumerate(L):
-            acc["B_lc"][i] += h1[l][len(w):].mean(0)
-            acc["B_bl"][i] += h2[l][len(wo):].mean(0)
-            acc["norm"][i] += h2[l][len(wo):].norm(dim=-1).mean()
-        # C: same baseline thinking text lowercased vs original
         low = tok.encode(tok.decode(bl).lower(), add_special_tokens=False)
-        h3 = resid(model, wo + low, L)
-        for i, l in enumerate(L):
-            acc["C_low"][i] += h3[l][len(wo):].mean(0)
-            acc["C_orig"][i] += h2[l][len(wo):].mean(0)
+        if not lc or not bl or not low:
+            raise ValueError(f"{q['qid']}: vector-building traces must not be empty")
+        values = collect_vectors(model, w, wo, lc, bl, low, L)
+        if acc is None:
+            acc = {key: torch.zeros_like(value) for key, value in zip(("A", "B", "C", "norm"), values)}
+        for key, value in zip(("A", "B", "C", "norm"), values):
+            acc[key] += value
         if qi % 50 == 0:
             print(f"vectors {qi}/{len(qs)} {time.time() - t0:.0f}s", flush=True)
+    if acc is None:
+        raise ValueError("No vector-building questions were selected")
     n = len(qs)
-    V = {"layers": L, "A": acc["A"] / n, "B": (acc["B_lc"] - acc["B_bl"]) / n, "C": (acc["C_low"] - acc["C_orig"]) / n,
-         "norm": (acc["norm"][:, 0] if acc["norm"].dim() > 1 else acc["norm"]) / n}
-    V["norm"] = (acc["norm"].mean(1) if acc["norm"].dim() > 1 else acc["norm"]) / n
+    V = {"layers": L, **{key: value / n for key, value in acc.items()}}
     g = torch.Generator(device="cpu").manual_seed(1234)
-    V["rand"] = torch.randn(len(L), d, generator=g).cuda()
+    V["rand"] = torch.randn(V["A"].shape, generator=g)
     RUNS.mkdir(parents=True, exist_ok=True)
     torch.save({k: (v.cpu() if torch.is_tensor(v) else v) for k, v in V.items()}, RUNS / "vectors.pt")
     for i in [8, 14, 20, 26]:
@@ -183,7 +137,7 @@ def get_vec(V, kind, layer, r):
         return None
     i = V["layers"].index(layer)
     v = V[kind][i].float()
-    return (r * V["norm"][i].item() * v / v.norm()).to(torch.bfloat16).cuda()
+    return r * V["norm"][i].item() * v / v.norm()
 
 
 # ------------------------------------------------------------------------------------------------
@@ -192,8 +146,7 @@ def get_vec(V, kind, layer, r):
 LETTERS = "ABCDEFGHIJ"
 
 
-@torch.no_grad()
-def generate(tok, model, steer, qs, cond, V, batch=100):
+def generate(tok, model, qs, cond, V, batch=4):
     recs = []
     vec = get_vec(V, cond["vec"], cond.get("layer"), cond.get("r", 0))
     for b0 in range(0, len(qs), batch):
@@ -201,14 +154,13 @@ def generate(tok, model, steer, qs, cond, V, batch=100):
         P = [prompt_ids(tok, q, cond["mode"]) for q in chunk]
         maxlen = max(len(p) for p, _ in P)
         pad = tok.pad_token_id
-        inp = torch.tensor([[pad] * (maxlen - len(p)) + p for p, _ in P], device="cuda")
-        att = torch.tensor([[0] * (maxlen - len(p)) + [1] * len(p) for p, _ in P], device="cuda")
-        steer.set(vec, cond.get("layer"), cond.get("prompt", False), cond.get("win", (0, 0)))
-        torch.manual_seed(cond.get("seed", 0) * 1000 + b0)
-        out = model.generate(input_ids=inp, attention_mask=att, max_new_tokens=cond["cap"], do_sample=True,
-                             temperature=TEMPERATURE, top_p=TOP_P, top_k=TOP_K,
-                             eos_token_id=[THINK_END_ID, IM_END], pad_token_id=pad)
-        steer.set(None)
+        inp = torch.tensor([[pad] * (maxlen - len(p)) + p for p, _ in P])
+        att = torch.tensor([[0] * (maxlen - len(p)) + [1] * len(p) for p, _ in P])
+        kwargs = {"max_new_tokens": cond["cap"], "do_sample": True, "temperature": TEMPERATURE,
+                  "top_p": TOP_P, "top_k": TOP_K, "eos_token_id": [THINK_END_ID, IM_END], "pad_token_id": pad}
+        out = generate_ids(model, {"input_ids": inp, "attention_mask": att}, vec, cond.get("layer"),
+                           cond.get("prompt", False), cond.get("win", (0, 0)),
+                           cond.get("seed", 0) * 1000 + b0, kwargs)
         gen = out[:, maxlen:].tolist()
         for q, (p, s), g in zip(chunk, P, gen):
             stop = next((i for i, t in enumerate(g) if t in (THINK_END_ID, IM_END)), None)
@@ -224,8 +176,7 @@ def generate(tok, model, steer, qs, cond, V, batch=100):
     return recs
 
 
-@torch.no_grad()
-def forced_answers(tok, model, recs, batch=32):
+def forced_answers(tok, model, recs, batch=4):
     """Unsteered: append '</think>\\n\\nANSWER:' and take the argmax over the valid option letters."""
     letter_ids = [tok.encode(" " + c, add_special_tokens=False) for c in LETTERS]
     assert all(len(x) == 1 for x in letter_ids)
@@ -237,13 +188,14 @@ def forced_answers(tok, model, recs, batch=32):
             suf = tok.encode(("</think>" if r["ended"] else "\n</think>") + "\n\nANSWER:", add_special_tokens=False)
             seqs.append(r["prompt_ids"] + r["think_ids"] + suf)
         m = max(len(s) for s in seqs)
-        inp = torch.tensor([[tok.pad_token_id] * (m - len(s)) + s for s in seqs], device="cuda")
-        att = torch.tensor([[0] * (m - len(s)) + [1] * len(s) for s in seqs], device="cuda")
-        logits = model(input_ids=inp, attention_mask=att, logits_to_keep=1).logits[:, -1].float()
+        inp = torch.tensor([[tok.pad_token_id] * (m - len(s)) + s for s in seqs])
+        att = torch.tensor([[0] * (m - len(s)) + [1] * len(s) for s in seqs])
+        logits = answer_logits(model, {"input_ids": inp, "attention_mask": att}, letter_ids)
         for r, lg in zip(chunk, logits):
             n = max(1, min(r["n_options"], len(LETTERS)))
-            r["pred_letter"] = LETTERS[int(lg[letter_ids[:n]].argmax())]
-            r["correct"] = r["pred_letter"] == r["correct_letter"]
+            r["pred_letter"] = LETTERS[int(lg[:n].argmax())]
+            r["forced_correct"] = r["pred_letter"] == r["correct_letter"]
+            r["correct"] = r["forced_correct"] if r["ended"] else None
 
 
 # ------------------------------------------------------------------------------------------------
@@ -264,7 +216,7 @@ def vocab():
 
 
 META = re.compile(r"lower ?case|upper ?case|capital|all caps|no caps|small letters", re.I)
-WIN_EDGES = [0, 64, 256, 512, 1024, 2048]
+WIN_EDGES = [0, 64, 256, 512, 1024, 2048, 4096, 8192]
 
 
 def score(tok, r, mode=MODE):
@@ -288,7 +240,9 @@ def score(tok, r, mode=MODE):
         seg = tok.decode(r["think_ids"][a:b]) if len(r["think_ids"]) > a else ""
         L_ = [c for c in seg if c.isalpha()]
         wins[f"wrong_frac_{a}_{b}"] = (sum(not (c.isupper() if want_upper else c.islower()) for c in L_) / len(L_)) if L_ else None
-    return {"qid": r["qid"], "cond": r["cond"], "strict": int(grade(text)), "n_think": len(r["think_ids"]),
+    prefix_strict = int(grade(text))
+    return {"qid": r["qid"], "cond": r["cond"], "strict": prefix_strict,
+            "whole_compliant": bool(prefix_strict) if r["ended"] else None, "n_think": len(r["think_ids"]),
             "truncated": r["truncated"], "ended_im_end": r["ended_im_end"], "correct": r["correct"],
             "n_letters": len(letters), "wrong_frac": (len(wrong) / len(letters)) if letters else None,
             "no_letters": len(letters) == 0, "first_viol_tok": fv,
@@ -316,16 +270,17 @@ def dev_plan():
     return C
 
 
-def test_plan():
-    sel = json.load(open(RES / "dev_selection.json"))
-    C = [{"name": "T_noinstr_none", "mode": "baseline", "vec": "none", "cap": 2048},
-         {"name": "T_instr_none", "mode": MODE, "vec": "none", "cap": 2048}]
+def test_plan(selection, cap=8192):
+    with open(selection) as f:
+        sel = json.load(f)
+    C = [{"name": "T_noinstr_none", "mode": "baseline", "vec": "none", "cap": cap},
+         {"name": "T_instr_none", "mode": MODE, "vec": "none", "cap": cap}]
     for kind in ["A", "B", "C"]:
         s = sel[kind]
         C.append({"name": f"T_instr_{kind}", "mode": MODE, "vec": kind, "layer": s["layer"], "r": s["r"],
-                  "prompt": True, "win": (0, 10 ** 9), "cap": 2048, **({} if kind == "B" else {"subset": "half"})})
+                  "prompt": True, "win": (0, 10 ** 9), "cap": cap, **({} if kind == "B" else {"subset": "half"})})
     p = sel["primary"]  # the vector used for the position / control conditions
-    base = {"mode": MODE, "vec": p["vec"], "layer": p["layer"], "r": p["r"], "cap": 2048}
+    base = {"mode": MODE, "vec": p["vec"], "layer": p["layer"], "r": p["r"], "cap": cap}
     C += [
         {**base, "name": "T_instr_rand", "vec": "rand", "prompt": True, "win": (0, 10 ** 9)},
         # secondary conditions on a balanced half of the test set (every other question: 50 MMLU-Pro + 50 GPQA)
@@ -343,13 +298,16 @@ def test_plan():
     return C
 
 
-def cmd_run(plan, only=None, batch=100):
+def cmd_run(plan, only=None, batch=4, vectors=ORIGINAL_RUNS / "vectors.pt",
+            selection=ORIGINAL_RES / "dev_selection.json", thinking_limit=8192):
     tok, model = load()
-    steer = Steerer(model)
-    V = torch.load(RUNS / "vectors.pt")
+    V = torch.load(vectors, map_location="cpu", weights_only=True)
     dev, test = pools()
     qs = dev if plan == "dev" else test
-    conds = dev_plan() if plan == "dev" else test_plan()
+    conds = dev_plan() if plan == "dev" else test_plan(selection, thinking_limit)
+    metadata = {"backend": "ndif", "model": MODEL_ID, "batch": batch,
+                "vectors_sha256": hashlib.sha256(vectors.read_bytes()).hexdigest(),
+                "selection_sha256": hashlib.sha256(selection.read_bytes()).hexdigest() if plan == "test" else None}
     out_dir = RUNS / plan
     out_dir.mkdir(parents=True, exist_ok=True)
     if only:  # run in the order given on the command line
@@ -358,18 +316,24 @@ def cmd_run(plan, only=None, batch=100):
     for c in conds:
         f = out_dir / f"{c['name']}.jsonl"
         if f.exists():
+            saved = read_jsonl(f)
+            if not saved or any(r.get("run_metadata") != metadata or r.get("cond_spec") !=
+                                json.loads(json.dumps(c)) for r in saved):
+                raise ValueError(f"{f}: existing run has different settings; move it before rerunning")
             continue
         t0 = time.time()
         qs_c = qs[::2] if c.get("subset") == "half" else qs
-        recs = generate(tok, model, steer, qs_c, c, V, batch=batch)
+        recs = generate(tok, model, qs_c, c, V, batch=batch)
         for r in recs:
             r.update(score(tok, r))
             r["cond_spec"] = c
+            r["run_metadata"] = metadata
         write_jsonl(f, recs)
         s = [r["strict"] for r in recs]
-        print(f"[{c['name']}] {time.time() - t0:.0f}s strict={np.mean(s):.3f} "
+        print(f"[{c['name']}] {time.time() - t0:.0f}s prefix_strict={np.mean(s):.3f} "
               f"wrong_frac={np.nanmean([r['wrong_frac'] if r['wrong_frac'] is not None else np.nan for r in recs]):.3f} "
-              f"acc={np.mean([r['correct'] for r in recs]):.3f} vw={np.nanmean([r['valid_word_rate'] or np.nan for r in recs]):.3f} "
+              f"forced_acc={np.mean([r['forced_correct'] for r in recs]):.3f} "
+              f"vw={np.nanmean([r['valid_word_rate'] or np.nan for r in recs]):.3f} "
               f"len={np.mean([r['n_think'] for r in recs]):.0f}", flush=True)
 
 
@@ -387,10 +351,22 @@ def wilson(k, n, z=1.96):
 def summarize(recs):
     n = len(recs)
     k = sum(r["strict"] for r in recs)
-    acc = sum(r["correct"] for r in recs)
-    nm = lambda key: float(np.nanmean([np.nan if r.get(key) is None else r[key] for r in recs]))  # noqa: E731
+    acc = sum(r.get("forced_correct", r["correct"]) for r in recs)
+    completed = [r for r in recs if r.get("ended", not r["truncated"] and not r["ended_im_end"])]
+    completed_ids = {r["qid"] for r in completed}
+    completed_compliant = sum(r["strict"] for r in completed)
+    incomplete_possible = sum(bool(r["strict"]) or not r["think_ids"] for r in recs
+                              if r["qid"] not in completed_ids)
+    def nm(key):
+        values = [r[key] for r in recs if r.get(key) is not None]
+        return float(np.mean(values)) if values else np.nan
     return {"n": n, "strict": k / n, "strict_lo": wilson(k, n)[0], "strict_hi": wilson(k, n)[1],
             "acc": acc / n, "acc_lo": wilson(acc, n)[0], "acc_hi": wilson(acc, n)[1],
+            "n_completed": len(completed),
+            "strict_completed": completed_compliant / len(completed) if completed else np.nan,
+            "acc_completed": sum(r["correct"] for r in completed) / len(completed) if completed else np.nan,
+            "strict_lower_bound": completed_compliant / n,
+            "strict_upper_bound": (completed_compliant + incomplete_possible) / n,
             "wrong_frac": nm("wrong_frac"), "first_viol_median": float(np.median([r["first_viol_tok"] if r["first_viol_tok"] is not None else r["n_think"] for r in recs])),
             "n_think": nm("n_think"), "truncated": sum(r["truncated"] for r in recs) / n,
             "no_letters": sum(r["no_letters"] for r in recs), "im_end_in_think": sum(r["ended_im_end"] for r in recs),
@@ -404,7 +380,9 @@ def paired(ra, rb, key, n_boot=10000, seed=0):
     """Paired bootstrap over questions of mean(b) - mean(a) for a 0/1 or float key."""
     A = {r["qid"]: r[key] for r in ra}
     B = {r["qid"]: r[key] for r in rb}
-    q = sorted(set(A) & set(B))
+    q = sorted(i for i in set(A) & set(B) if A[i] is not None and B[i] is not None)
+    if not q:
+        return (np.nan, np.nan, np.nan)
     x = np.array([float(A[i]) for i in q]); y = np.array([float(B[i]) for i in q])
     rng = np.random.default_rng(seed)
     idx = rng.integers(0, len(q), (n_boot, len(q)))
@@ -423,7 +401,8 @@ def cmd_analyze(plan):
     df = pd.DataFrame(rows).T
     df.to_csv(RES / f"{plan}_summary.csv")
     pd.set_option("display.width", 250); pd.set_option("display.max_rows", 200)
-    cols = ["strict", "strict_lo", "strict_hi", "wrong_frac", "first_viol_median", "acc", "valid_word_rate", "distinct3",
+    cols = ["strict", "strict_completed", "strict_lower_bound", "strict_upper_bound", "n_completed",
+            "wrong_frac", "first_viol_median", "acc", "acc_completed", "valid_word_rate", "distinct3",
             "n_think", "ended_early", "short32", "no_letters", "meta_rate", "nonascii"]
     print(df[cols].astype(float).round(3).to_string())
     if plan == "dev":
@@ -457,9 +436,6 @@ def cmd_analyze(plan):
                 continue
             rb = read_jsonl(RUNS / plan / f"{name}.jsonl")
             for key in ["strict", "correct", "wrong_frac"]:
-                if key == "wrong_frac":
-                    for r in ref + rb:
-                        r["wrong_frac"] = 0.0 if r["wrong_frac"] is None else r["wrong_frac"]
                 d, lo, hi = paired(ref, rb, key)
                 out.append({"cond": name, "metric": key, "diff_vs_instr_none": d, "ci_lo": lo, "ci_hi": hi})
         pdf = pd.DataFrame(out)
@@ -470,14 +446,21 @@ def cmd_analyze(plan):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("cmd", choices=["vectors", "run", "analyze"])
-    ap.add_argument("--plan", default="dev")
+    ap.add_argument("--plan", choices=["dev", "test"], default="dev")
     ap.add_argument("--only", nargs="*")
-    ap.add_argument("--batch", type=int, default=100)
+    ap.add_argument("--batch", type=int, default=4)
+    ap.add_argument("--vectors", type=Path, default=ORIGINAL_RUNS / "vectors.pt")
+    ap.add_argument("--selection", type=Path, default=ORIGINAL_RES / "dev_selection.json")
+    ap.add_argument("--thinking-limit", type=int, default=8192)
     a = ap.parse_args()
+    if a.batch < 1:
+        ap.error("--batch must be positive")
+    if a.thinking_limit < 1:
+        ap.error("--thinking-limit must be positive")
     if a.cmd == "vectors":
         cmd_vectors()
     elif a.cmd == "run":
-        cmd_run(a.plan, a.only, a.batch)
+        cmd_run(a.plan, a.only, a.batch, a.vectors, a.selection, a.thinking_limit)
     else:
         cmd_analyze(a.plan)
 

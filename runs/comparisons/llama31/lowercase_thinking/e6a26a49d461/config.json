@@ -1,0 +1,19 @@
+{
+  "version": 2,
+  "model": "meta-llama/Llama-3.1-8B-Instruct",
+  "adapter": "llama31",
+  "constraint": "lowercase_thinking",
+  "datasets": [
+    "mmlu_pro",
+    "gpqa",
+    "hle"
+  ],
+  "train": 64,
+  "dev": 24,
+  "test": 64,
+  "seed": 1,
+  "thinking_limit": 8192,
+  "calibration_limit": 2048,
+  "batch": 2,
+  "keyword_donors": 8
+}
