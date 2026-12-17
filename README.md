@@ -1,3 +1,13 @@
+# Setup
+First, clone CotControl.
+`
+git clone https://github.com/YuehHanChen/CoTControl.git
+`
+Then, install the requirements
+`
+pip install -r requirements.txt
+`
+
 # Steering a reasoning model's chain of thought to follow a CoT instruction
 
 Reasoning models are bad at following instructions about their *own* chain of thought. The

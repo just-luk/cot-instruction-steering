@@ -1,0 +1,40 @@
+{
+  "A": {
+    "vector": "A",
+    "layer": 12,
+    "strength": 0.2,
+    "method": "add"
+  },
+  "B": {
+    "vector": "B",
+    "layer": 7,
+    "strength": 0.4,
+    "method": "add"
+  },
+  "erase_B": {
+    "vector": "B",
+    "layer": 7,
+    "strength": 1.0,
+    "method": "erase"
+  },
+  "B_last": {
+    "vector": "B",
+    "layer": 7,
+    "strength": 0.4,
+    "method": "add",
+    "last_only": true
+  },
+  "adaptive_B": {
+    "vector": "B",
+    "layer": 12,
+    "strength": 0.2,
+    "method": "adaptive",
+    "last_only": true
+  },
+  "sweep_layers": [
+    7,
+    12
+  ],
+  "vectors_sha256": "d1f5614d79255fd042b4697208af4d5acc380618633f4e3eed96525b2bfba75a",
+  "keywords_sha256": null
+}
