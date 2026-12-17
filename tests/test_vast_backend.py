@@ -39,12 +39,13 @@ class VastBackendTests(unittest.TestCase):
         args = argparse.Namespace(command="all", model="llama31", constraint=["lowercase_thinking"],
                                   datasets=["mmlu_pro", "gpqa", "hle"], train=64, dev=24, test=64, seed=1,
                                   thinking_limit=8192, calibration_limit=2048, batch=2, session_batches=1,
-                                  keyword_donors=8, full_layer_sweep=False, only=None)
+                                  keyword_donors=8, full_layer_sweep=False, only=None, gpus=2)
         spec = experiments.config(argparse.Namespace(**{**vars(args), "constraint": "lowercase_thinking"}))
         self.assertEqual(experiments.experiment_dir(spec).name, "b4049e30787e")
         command = vast_backend.experiment_arguments(args)
         self.assertEqual(command[:3], ["all", "--backend", "local"])
         self.assertEqual(command[command.index("--batch") + 1], "2")
+        self.assertEqual(command[command.index("--gpus") + 1], "2")
         self.assertNotIn("--vast-instance", command)
 
     def test_local_execution_passes_remote_false(self):
@@ -57,7 +58,7 @@ class VastBackendTests(unittest.TestCase):
                                   datasets=["mmlu_pro", "gpqa", "hle"], train=64, dev=24, test=64, seed=1,
                                   thinking_limit=8192, calibration_limit=2048, batch=2, session_batches=1,
                                   keyword_donors=8, full_layer_sweep=False, only=None, vast_instance="123",
-                                  vast_python="python3", vast_workdir="/workspace/job", vast_recover=False)
+                                  vast_python="python3", vast_workdir="/workspace/job", vast_recover=False, gpus=2)
         with tempfile.TemporaryDirectory() as local_dir, tempfile.TemporaryDirectory() as remote_dir:
             local, remote = Path(local_dir), Path(remote_dir)
             for name in ("experiments.py", "common.py", "ndif_backend.py", "requirements.txt"):
@@ -91,6 +92,7 @@ class VastBackendTests(unittest.TestCase):
                 workspace = remote / "workspace/job"
                 self.assertEqual((workspace / root / "existing.jsonl").read_text(), "existing")
                 self.assertIn("--backend local", command[-1])
+                self.assertIn("--gpus 2", command[-1])
                 (workspace / root / "new.jsonl").write_text("new")
                 return subprocess.CompletedProcess(command, 0)
 

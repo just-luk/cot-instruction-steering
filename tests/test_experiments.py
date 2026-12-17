@@ -39,6 +39,28 @@ class Pieces:
 
 
 class ExperimentTests(unittest.TestCase):
+    def test_two_gpu_model_load_requires_two_devices_and_valid_map(self):
+        tokenizer = SimpleNamespace(padding_side="right", pad_token_id=1)
+        raw_model = SimpleNamespace(hf_device_map={"model.layers.0": 0, "model.layers.1": 1})
+        model = SimpleNamespace(tokenizer=tokenizer, pipeline=SimpleNamespace(model=raw_model))
+        with patch("torch.cuda.is_available", return_value=True), \
+             patch("torch.cuda.device_count", return_value=2), \
+             patch("torch.cuda.mem_get_info", return_value=(1000, 1000)), \
+             patch("nnsight.TransformersModel", return_value=model) as constructor:
+            experiments.load_model("llama31", local=True, gpus=2)
+            self.assertEqual(constructor.call_args.kwargs["device_map"], "balanced")
+            self.assertEqual(constructor.call_args.kwargs["max_memory"], {0: 850, 1: 850})
+            raw_model.hf_device_map = {"model": 0}
+            with self.assertRaisesRegex(RuntimeError, "both GPUs"):
+                experiments.load_model("llama31", local=True, gpus=2)
+            raw_model.hf_device_map = {"layer0": 0, "layer1": 1, "layer2": "cpu"}
+            with self.assertRaisesRegex(RuntimeError, "both GPUs"):
+                experiments.load_model("llama31", local=True, gpus=2)
+        with patch("torch.cuda.is_available", return_value=True), \
+             patch("torch.cuda.device_count", return_value=1):
+            with self.assertRaisesRegex(RuntimeError, "two visible CUDA GPUs"):
+                experiments.load_model("llama31", local=True, gpus=2)
+
     def test_progress_preserves_ndif_logs_and_redraws(self):
         class Terminal(io.StringIO):
             def isatty(self):

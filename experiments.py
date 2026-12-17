@@ -215,11 +215,24 @@ def experiment_dir(spec):
     return OUT / spec["adapter"] / spec["constraint"] / digest
 
 
-def load_model(adapter, local=False):
+def load_model(adapter, local=False, gpus=1):
     from nnsight import TransformersModel
     if local and not torch.cuda.is_available():
         raise RuntimeError("Local execution requires an available CUDA GPU")
-    model = TransformersModel(MODELS[adapter], task="text-generation", dispatch=local)
+    options = {}
+    if local and gpus == 2:
+        if torch.cuda.device_count() < 2:
+            raise RuntimeError("--gpus 2 requires two visible CUDA GPUs")
+        options = {"device_map": "balanced",
+                   "max_memory": {i: int(torch.cuda.mem_get_info(i)[0] * 0.85) for i in range(2)}}
+    model = TransformersModel(MODELS[adapter], task="text-generation", dispatch=local, **options)
+    if local and gpus == 2:
+        device_map = getattr(model.pipeline.model, "hf_device_map", None) or {}
+        devices = {str(device) for device in device_map.values()}
+        if not devices.issubset({"0", "1", "cuda:0", "cuda:1"}) or not (
+                devices & {"0", "cuda:0"} and devices & {"1", "cuda:1"}):
+            raise RuntimeError(f"Model was not placed entirely on both GPUs: {device_map}")
+        print(f"Model device map: {device_map}", flush=True)
     tokenizer = model.tokenizer
     tokenizer.padding_side = "left"
     if tokenizer.pad_token_id is None:
@@ -741,6 +754,8 @@ def main():
     ap.add_argument("--only", nargs="+")
     ap.add_argument("--backend", choices=("ndif", "vast", "local"), default="ndif",
                     help="NDIF, an existing Vast.ai instance, or this machine's CUDA GPU")
+    ap.add_argument("--gpus", type=int, choices=(1, 2), default=1,
+                    help="number of GPUs for local or Vast execution (default: 1)")
     ap.add_argument("--vast-instance", help="existing Vast.ai instance ID")
     ap.add_argument("--vast-python", default="python3", help="Python executable on the instance")
     ap.add_argument("--vast-workdir", help="absolute remote workspace path (required for recovery)")
@@ -760,6 +775,8 @@ def main():
     constraints = list(CONSTRAINTS) if args.constraint == ["all"] else args.constraint
     if args.command == "keywords" and constraints != ["word_suppression"]:
         ap.error("keywords requires --constraint word_suppression")
+    if args.backend == "ndif" and args.gpus != 1:
+        ap.error("--gpus applies only to local and Vast execution")
     if args.backend == "vast":
         if not args.vast_instance:
             ap.error("--backend vast requires --vast-instance")
@@ -773,7 +790,9 @@ def main():
 
     @lru_cache(maxsize=1)
     def get_model():
-        return load_model(args.model, local=True) if args.backend == "local" else load_model(args.model)
+        if args.backend == "local":
+            return load_model(args.model, local=True, gpus=2) if args.gpus == 2 else load_model(args.model, local=True)
+        return load_model(args.model)
 
     workflow = []
     for constraint in constraints:

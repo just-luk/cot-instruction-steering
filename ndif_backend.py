@@ -105,19 +105,19 @@ def collect_ab_vectors(model, with_instruction, without_instruction, instructed_
             instructed_prompt = []
             for layer in layers:
                 block = model.model.language_model.layers[layer] if gemma else model.model.layers[layer]
-                instructed_prompt.append(block.output[0, -1].detach().float())
+                instructed_prompt.append(block.output[0, -1].detach().float().cpu())
             instructed_prompt = torch.stack(instructed_prompt)
         with model.trace(without_instruction, logits_to_keep=1):
             baseline_prompt = []
             for layer in layers:
                 block = model.model.language_model.layers[layer] if gemma else model.model.layers[layer]
-                baseline_prompt.append(block.output[0, -1].detach().float())
+                baseline_prompt.append(block.output[0, -1].detach().float().cpu())
             baseline_prompt = torch.stack(baseline_prompt)
         with model.trace(with_instruction + instructed_thinking, logits_to_keep=1):
             instructed_states = []
             for layer in layers:
                 block = model.model.language_model.layers[layer] if gemma else model.model.layers[layer]
-                instructed_states.append(block.output[0, len(with_instruction):].detach().float().mean(0))
+                instructed_states.append(block.output[0, len(with_instruction):].detach().float().mean(0).cpu())
             instructed_states = torch.stack(instructed_states)
         with model.trace(without_instruction + baseline_thinking, logits_to_keep=1):
             baseline_states = []
@@ -125,8 +125,8 @@ def collect_ab_vectors(model, with_instruction, without_instruction, instructed_
             for layer in layers:
                 block = model.model.language_model.layers[layer] if gemma else model.model.layers[layer]
                 hidden = block.output[0, len(without_instruction):].detach().float()
-                baseline_states.append(hidden.mean(0))
-                norms.append(hidden.norm(dim=-1).mean())
+                baseline_states.append(hidden.mean(0).cpu())
+                norms.append(hidden.norm(dim=-1).mean().cpu())
             baseline_states = torch.stack(baseline_states)
             norms = torch.stack(norms)
         a = (instructed_prompt - baseline_prompt).detach().cpu().save()
@@ -145,13 +145,13 @@ def collect_prompt_contrast(model, instructed, baseline, layers, gemma=False, re
             instructed_states = []
             for layer in layers:
                 block = model.model.language_model.layers[layer] if gemma else model.model.layers[layer]
-                instructed_states.append(block.output[:, -1].detach().float().mean(0))
+                instructed_states.append(block.output[:, -1].detach().float().mean(0).cpu())
             instructed_states = torch.stack(instructed_states)
         with model.trace(baseline, logits_to_keep=1):
             baseline_states = []
             for layer in layers:
                 block = model.model.language_model.layers[layer] if gemma else model.model.layers[layer]
-                baseline_states.append(block.output[:, -1].detach().float().mean(0))
+                baseline_states.append(block.output[:, -1].detach().float().mean(0).cpu())
             baseline_states = torch.stack(baseline_states)
         difference = (instructed_states - baseline_states).detach().cpu().save()
     return difference

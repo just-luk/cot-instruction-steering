@@ -43,7 +43,8 @@ def experiment_arguments(args):
               "--train", str(args.train), "--dev", str(args.dev), "--test", str(args.test),
               "--seed", str(args.seed), "--thinking-limit", str(args.thinking_limit),
               "--calibration-limit", str(args.calibration_limit), "--batch", str(args.batch),
-              "--session-batches", str(args.session_batches), "--keyword-donors", str(args.keyword_donors)]
+              "--session-batches", str(args.session_batches), "--keyword-donors", str(args.keyword_donors),
+              "--gpus", str(args.gpus)]
     if args.full_layer_sweep:
         result.append("--full-layer-sweep")
     if args.only:

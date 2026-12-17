@@ -183,8 +183,15 @@ For the existing default Llama run, first stop the NDIF command and then run:
 
 ```bash
 python experiments.py all --model llama31 --constraint lowercase_thinking \
-  --backend vast --vast-instance YOUR_INSTANCE_ID
+  --backend vast --vast-instance YOUR_INSTANCE_ID --gpus 2
 ```
+
+`--gpus 2` splits the model's layers across the first two visible CUDA GPUs; without it the default is one GPU.
+Both GPUs must be visible to PyTorch. The two-GPU option requires `accelerate` (included in `requirements.txt`)
+and stops if the weights cannot be placed entirely on both GPUs. It reserves some GPU memory for generation,
+but long responses may still run out of memory. Splitting layers is not guaranteed to be faster than one GPU.
+Install the updated requirements on the instance with `python -m pip install -r requirements.txt` before starting.
+The same flag works with `--backend local`; it is not an NDIF setting.
 
 Use the original options if they differed from the defaults; the backend is not part of the experiment hash.
 For an individual step, replace `all` with that step and keep its original options, including `--full-layer-sweep`
@@ -199,7 +206,7 @@ fails, first verify the remote process has stopped. Then retrieve the results us
 
 ```bash
 python experiments.py all --model llama31 --constraint lowercase_thinking \
-  --backend vast --vast-instance YOUR_INSTANCE_ID --vast-recover \
+  --backend vast --vast-instance YOUR_INSTANCE_ID --gpus 2 --vast-recover \
   --vast-workdir /workspace/cot-steering-PRINTED_ID
 ```
 
