@@ -51,15 +51,47 @@ class ExperimentTests(unittest.TestCase):
             self.assertEqual(constructor.call_args.kwargs["device_map"], "balanced")
             self.assertEqual(constructor.call_args.kwargs["max_memory"], {0: 850, 1: 850})
             raw_model.hf_device_map = {"model": 0}
-            with self.assertRaisesRegex(RuntimeError, "both GPUs"):
+            with self.assertRaisesRegex(RuntimeError, "all 2 GPUs"):
                 experiments.load_model("llama31", local=True, gpus=2)
             raw_model.hf_device_map = {"layer0": 0, "layer1": 1, "layer2": "cpu"}
-            with self.assertRaisesRegex(RuntimeError, "both GPUs"):
+            with self.assertRaisesRegex(RuntimeError, "all 2 GPUs"):
                 experiments.load_model("llama31", local=True, gpus=2)
         with patch("torch.cuda.is_available", return_value=True), \
              patch("torch.cuda.device_count", return_value=1):
-            with self.assertRaisesRegex(RuntimeError, "two visible CUDA GPUs"):
+            with self.assertRaisesRegex(RuntimeError, "2 visible CUDA GPUs"):
                 experiments.load_model("llama31", local=True, gpus=2)
+
+    def test_four_gpu_model_load_requires_all_four_devices(self):
+        tokenizer = SimpleNamespace(padding_side="right", pad_token_id=1)
+        raw_model = SimpleNamespace(hf_device_map={f"layer{i}": f"cuda:{i}" for i in range(4)})
+        model = SimpleNamespace(tokenizer=tokenizer, pipeline=SimpleNamespace(model=raw_model))
+        with patch("torch.cuda.is_available", return_value=True), \
+             patch("torch.cuda.device_count", return_value=4), \
+             patch("torch.cuda.mem_get_info", return_value=(1000, 1000)), \
+             patch("nnsight.TransformersModel", return_value=model) as constructor:
+            experiments.load_model("qwen3", local=True, gpus=4)
+            self.assertEqual(constructor.call_args.kwargs["device_map"], "balanced")
+            self.assertEqual(constructor.call_args.kwargs["max_memory"], {0: 850, 1: 850, 2: 850, 3: 850})
+            raw_model.hf_device_map.pop("layer3")
+            with self.assertRaisesRegex(RuntimeError, "all 4 GPUs"):
+                experiments.load_model("qwen3", local=True, gpus=4)
+            raw_model.hf_device_map["layer3"] = "cpu"
+            with self.assertRaisesRegex(RuntimeError, "all 4 GPUs"):
+                experiments.load_model("qwen3", local=True, gpus=4)
+        with patch("torch.cuda.is_available", return_value=True), \
+             patch("torch.cuda.device_count", return_value=3):
+            with self.assertRaisesRegex(RuntimeError, "4 visible CUDA GPUs"):
+                experiments.load_model("qwen3", local=True, gpus=4)
+
+    def test_local_cli_passes_four_gpu_selection_to_model(self):
+        argv = ["experiments.py", "dev", "--backend", "local", "--gpus", "4", "--model", "qwen3"]
+        with patch.object(sys, "argv", argv), \
+             patch.object(experiments, "load_model", return_value=(None, None)) as load, \
+             patch.object(experiments, "run_command",
+                          side_effect=lambda args, parser, get_model, **kwargs: get_model()), \
+             contextlib.redirect_stdout(io.StringIO()):
+            experiments.main()
+            load.assert_called_once_with("qwen3", local=True, gpus=4)
 
     def test_progress_preserves_ndif_logs_and_redraws(self):
         class Terminal(io.StringIO):
@@ -119,6 +151,48 @@ class ExperimentTests(unittest.TestCase):
         iterator.close()
         progress.advance.assert_called_once_with(7)
         progress.remove_task.assert_called_once_with(7)
+
+    def test_generation_token_count_is_visible_while_batch_runs(self):
+        class Terminal(io.StringIO):
+            def isatty(self):
+                return True
+
+        terminal = Terminal()
+        with patch("sys.stdout", terminal), patch("sys.stderr", terminal), \
+             patch.object(experiments, "Console",
+                          side_effect=lambda file: Console(file=file, force_terminal=True, width=100)):
+            with experiments.progress_display() as progress:
+                streamer = experiments.GenerationProgress(progress, 4)
+                streamer.put(torch.tensor([[1, 2]]))
+                streamer.put(torch.tensor([3]))
+                progress.refresh()
+                streamer.end()
+                streamer.close()
+        output = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", terminal.getvalue())
+        self.assertIn("1/4 tokens", output)
+
+    def test_token_progress_is_local_only_and_cleans_up_on_failure(self):
+        tok = Pieces()
+        tok.pad_token_id = 0
+        question = {"qid": "q0", "dataset": "example", "row": 0}
+        spec = {"batch": 1, "seed": 3, "adapter": "qwen3", "constraint": "lowercase_thinking",
+                "thinking_limit": 100}
+        for local in (True, False):
+            with self.subTest(local=local):
+                progress = unittest.mock.Mock()
+                progress.add_task.side_effect = [1, 2]
+
+                def generate(model, inputs, vec, layer, all_tokens, interval, seed, kwargs, **extra):
+                    self.assertEqual("streamer" in kwargs, local)
+                    raise RuntimeError("interrupted generation")
+
+                with patch.object(experiments, "LOCAL_EXECUTION", local), \
+                     patch.object(experiments, "prompt_ids", return_value=[2, 10]), \
+                     patch.object(experiments, "generate_ids", side_effect=generate):
+                    with self.assertRaisesRegex(RuntimeError, "interrupted generation"):
+                        experiments.build_records(tok, None, [question], "baseline", spec, progress=progress)
+                if local:
+                    progress.remove_task.assert_any_call(2)
 
     def test_completed_and_total_counts_remain_visible_with_long_labels(self):
         class Terminal(io.StringIO):

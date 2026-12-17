@@ -1,0 +1,19 @@
+{
+  "version": 2,
+  "model": "Qwen/Qwen3-8B",
+  "adapter": "qwen3",
+  "constraint": "word_suppression",
+  "datasets": [
+    "mmlu_pro",
+    "gpqa",
+    "hle"
+  ],
+  "train": 64,
+  "dev": 24,
+  "test": 64,
+  "seed": 1,
+  "thinking_limit": 8192,
+  "calibration_limit": 2048,
+  "batch": 2,
+  "keyword_donors": 8
+}

@@ -1,5 +1,5 @@
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 from nnsight import TransformersModel
@@ -23,6 +23,47 @@ class NDIFBackendTest(unittest.TestCase):
         tokenizer = Tokenizer(models.WordLevel({str(i): i for i in range(32)}, unk_token="0"))
         tokenizer = PreTrainedTokenizerFast(tokenizer_object=tokenizer, pad_token="0", eos_token="31")
         cls.model = TransformersModel(cls.raw_model, tokenizer=tokenizer, task="text-generation", device="cpu")
+
+    def test_local_generation_progress_preserves_results(self):
+        from experiments import GenerationProgress
+
+        inputs = {"input_ids": torch.tensor([[1, 2, 3]]), "attention_mask": torch.ones(1, 3, dtype=torch.long)}
+        opts = {"max_new_tokens": 4, "min_new_tokens": 4, "do_sample": True,
+                "eos_token_id": 31, "pad_token_id": 0}
+        direction = torch.ones(16) * 0.1
+        progress = Mock()
+        progress.add_task.return_value = 7
+        streamer = GenerationProgress(progress, 4)
+        for vec in (None, direction):
+            expected = generate_ids(self.model, inputs, vec, 1, True, (0, 100), 42, opts, remote=False)
+            actual = generate_ids(self.model, inputs, vec, 1, True, (0, 100), 42,
+                                  {**opts, "streamer": streamer}, remote=False)
+            torch.testing.assert_close(actual, expected)
+        self.assertEqual(progress.reset.call_count, 2)
+        self.assertEqual(progress.advance.call_count, 8)
+        self.assertEqual(progress.update.call_count, 2)
+        streamer.close()
+        progress.remove_task.assert_called_once_with(7)
+
+    def test_grouped_local_generation_progress_resets_for_each_batch(self):
+        from experiments import GenerationProgress
+
+        inputs = {"input_ids": torch.tensor([[1, 2, 3]]), "attention_mask": torch.ones(1, 3, dtype=torch.long)}
+        opts = {"max_new_tokens": 2, "min_new_tokens": 2, "do_sample": False,
+                "eos_token_id": 31, "pad_token_id": 0}
+        progress = Mock()
+        progress.add_task.return_value = 7
+        streamer = GenerationProgress(progress, 2)
+        jobs = [(inputs, None, 42), (inputs, None, 43)]
+        expected = generate_ids_grouped(self.model, jobs, 1, True, (0, 100), opts, remote=False)
+        actual = generate_ids_grouped(self.model, jobs, 1, True, (0, 100), {**opts, "streamer": streamer},
+                                      remote=False)
+        for result, reference in zip(actual, expected):
+            torch.testing.assert_close(result, reference)
+        self.assertEqual(progress.reset.call_count, 2)
+        self.assertEqual(progress.advance.call_count, 4)
+        self.assertEqual(progress.update.call_count, 2)
+        streamer.close()
 
     def test_direct_local_grouped_execution(self):
         batches = [{"input_ids": torch.tensor([[n, 2]]), "attention_mask": torch.ones(1, 2, dtype=torch.long)}

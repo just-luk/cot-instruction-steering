@@ -167,6 +167,27 @@ def track(items, progress, description, describe=None, unit="tasks"):
         progress.remove_task(task)
 
 
+class GenerationProgress:
+    def __init__(self, progress, limit):
+        self.progress = progress
+        self.task = progress.add_task("Current batch tokens (maximum)", total=limit, unit="tokens", visible=False)
+        self.prompt = True
+
+    def put(self, value):
+        if self.prompt:
+            self.prompt = False
+            self.progress.reset(self.task, visible=True)
+        else:
+            self.progress.advance(self.task)
+
+    def end(self):
+        self.progress.update(self.task, visible=False)
+        self.prompt = True
+
+    def close(self):
+        self.progress.remove_task(self.task)
+
+
 @lru_cache(maxsize=None)
 def samples(dataset, mode):
     return {s["id"]: s for s in load_evaluation_data(REPO_QA / "datasets" / DATASETS[dataset], mode=mode)}
@@ -220,18 +241,17 @@ def load_model(adapter, local=False, gpus=1):
     if local and not torch.cuda.is_available():
         raise RuntimeError("Local execution requires an available CUDA GPU")
     options = {}
-    if local and gpus == 2:
-        if torch.cuda.device_count() < 2:
-            raise RuntimeError("--gpus 2 requires two visible CUDA GPUs")
+    if local and gpus > 1:
+        if torch.cuda.device_count() < gpus:
+            raise RuntimeError(f"--gpus {gpus} requires {gpus} visible CUDA GPUs")
         options = {"device_map": "balanced",
-                   "max_memory": {i: int(torch.cuda.mem_get_info(i)[0] * 0.85) for i in range(2)}}
+                   "max_memory": {i: int(torch.cuda.mem_get_info(i)[0] * 0.85) for i in range(gpus)}}
     model = TransformersModel(MODELS[adapter], task="text-generation", dispatch=local, **options)
-    if local and gpus == 2:
+    if local and gpus > 1:
         device_map = getattr(model.pipeline.model, "hf_device_map", None) or {}
-        devices = {str(device) for device in device_map.values()}
-        if not devices.issubset({"0", "1", "cuda:0", "cuda:1"}) or not (
-                devices & {"0", "cuda:0"} and devices & {"1", "cuda:1"}):
-            raise RuntimeError(f"Model was not placed entirely on both GPUs: {device_map}")
+        devices = {str(device).removeprefix("cuda:") for device in device_map.values()}
+        if devices != {str(i) for i in range(gpus)}:
+            raise RuntimeError(f"Model was not placed entirely on all {gpus} GPUs: {device_map}")
         print(f"Model device map: {device_map}", flush=True)
     tokenizer = model.tokenizer
     tokenizer.padding_side = "left"
@@ -449,15 +469,22 @@ def build_records(tokenizer, model, questions, mode, spec, vec=None, layer=None,
         jobs = [(item[3], item[4], spec["seed"] * 1000 + item[0]) for item in pending]
         options = {"gemma": spec["adapter"] == "gemma4", "steering": steering,
                    "strength": strength, "adaptive": adaptive}
-        if len(jobs) == 1:
-            inputs, batch_vec, seed = jobs[0]
-            generated_batches = [execute(generate_ids, model, inputs, batch_vec, layer, not last_only,
-                                              (0, 10 ** 9), seed, kwargs, **options)]
-        elif jobs:
-            generated_batches = execute(generate_ids_grouped, model, jobs, layer, not last_only, (0, 10 ** 9),
-                                                     kwargs, **options)
-        else:
-            generated_batches = []
+        token_progress = GenerationProgress(progress, kwargs["max_new_tokens"]) if (
+            jobs and LOCAL_EXECUTION and progress is not None) else None
+        generation_kwargs = {**kwargs, "streamer": token_progress} if token_progress is not None else kwargs
+        try:
+            if len(jobs) == 1:
+                inputs, batch_vec, seed = jobs[0]
+                generated_batches = [execute(generate_ids, model, inputs, batch_vec, layer, not last_only,
+                                             (0, 10 ** 9), seed, generation_kwargs, **options)]
+            elif jobs:
+                generated_batches = execute(generate_ids_grouped, model, jobs, layer, not last_only, (0, 10 ** 9),
+                                            generation_kwargs, **options)
+            else:
+                generated_batches = []
+        finally:
+            if token_progress is not None:
+                token_progress.close()
         if len(generated_batches) != len(pending):
             raise ValueError("Generation session returned a different number of batches than requested")
         for (start, chunk, prompts, inputs, _, checkpoint_path, signature), generated in zip(pending, generated_batches):
@@ -754,7 +781,7 @@ def main():
     ap.add_argument("--only", nargs="+")
     ap.add_argument("--backend", choices=("ndif", "vast", "local"), default="ndif",
                     help="NDIF, an existing Vast.ai instance, or this machine's CUDA GPU")
-    ap.add_argument("--gpus", type=int, choices=(1, 2), default=1,
+    ap.add_argument("--gpus", type=int, choices=(1, 2, 4), default=1,
                     help="number of GPUs for local or Vast execution (default: 1)")
     ap.add_argument("--vast-instance", help="existing Vast.ai instance ID")
     ap.add_argument("--vast-python", default="python3", help="Python executable on the instance")
@@ -791,7 +818,8 @@ def main():
     @lru_cache(maxsize=1)
     def get_model():
         if args.backend == "local":
-            return load_model(args.model, local=True, gpus=2) if args.gpus == 2 else load_model(args.model, local=True)
+            return (load_model(args.model, local=True, gpus=args.gpus)
+                    if args.gpus > 1 else load_model(args.model, local=True))
         return load_model(args.model)
 
     workflow = []

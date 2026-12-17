@@ -7,6 +7,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import uuid
 from pathlib import Path
@@ -18,8 +19,12 @@ from common import ROOT
 def ssh_address(instance):
     if not re.fullmatch(r"[0-9]+", instance):
         raise ValueError("Vast instance ID must be numeric")
-    result = subprocess.run(["vastai", "ssh-url", instance], check=True, capture_output=True, text=True)
-    url = urlsplit(result.stdout.strip())
+    result = subprocess.run(["vastai", "ssh-url", instance], capture_output=True, text=True)
+    output = result.stdout.strip()
+    if result.returncode or not output or output.lower().startswith("error:"):
+        detail = result.stderr.strip() or output or "no response from Vast CLI"
+        raise RuntimeError(f"vastai ssh-url failed: {detail}")
+    url = urlsplit(output)
     if (url.scheme != "ssh" or not url.hostname or not url.port or not url.username
             or url.password or url.path or url.query or url.fragment
             or not re.fullmatch(r"[A-Za-z0-9_.-]+", url.username)
@@ -103,7 +108,7 @@ def run_vast(args, constraints):
 
     if not args.vast_recover:
         remote_command(ssh, "mkdir", "-p", str(Path(workdir).parent))
-        remote_command(ssh, "mkdir", workdir)
+        remote_command(ssh, "mkdir", "-p", workdir)
         remote_command(ssh, "mkdir", "-p", f"{workdir}/CoTControl/CoT-Control-QA/datasets")
         for file in ("experiments.py", "common.py", "ndif_backend.py", "requirements.txt"):
             rsync(port, ROOT / file, f"{host}:{workdir}/")
@@ -119,8 +124,10 @@ def run_vast(args, constraints):
         command = ["cd", workdir]
         # The command is assembled from shell-quoted arguments; no local shell is used.
         remote = f"{shlex.join(command)} && {shlex.join([args.vast_python, 'experiments.py', *experiment_arguments(args)])}"
+        interactive = sys.stdin.isatty() and sys.stdout.isatty() and sys.stderr.isatty()
+        run_ssh = [ssh[0], "-t", *ssh[1:]] if interactive else ssh
         try:
-            subprocess.run([*ssh, remote], check=True)
+            subprocess.run([*run_ssh, remote], check=True)
         except subprocess.CalledProcessError as error:
             if error.returncode == 255:
                 raise RuntimeError(f"SSH connection lost; check the remote job has stopped, then recover {workdir}") from error

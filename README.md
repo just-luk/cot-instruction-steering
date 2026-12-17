@@ -187,8 +187,9 @@ python experiments.py all --model llama31 --constraint lowercase_thinking \
 ```
 
 `--gpus 2` splits the model's layers across the first two visible CUDA GPUs; without it the default is one GPU.
-Both GPUs must be visible to PyTorch. The two-GPU option requires `accelerate` (included in `requirements.txt`)
-and stops if the weights cannot be placed entirely on both GPUs. It reserves some GPU memory for generation,
+Use `--gpus 4` to split across the first four visible GPUs instead. All requested GPUs must be visible to PyTorch.
+Multi-GPU execution requires `accelerate` (included in `requirements.txt`) and stops if the weights cannot be
+placed entirely on all requested GPUs. It reserves some GPU memory for generation,
 but long responses may still run out of memory. Splitting layers is not guaranteed to be faster than one GPU.
 Install the updated requirements on the instance with `python -m pip install -r requirements.txt` before starting.
 The same flag works with `--backend local`; it is not an NDIF setting.
@@ -232,11 +233,15 @@ job at a time per loaded model copy, so grouping saves request overhead but does
 and may provide little benefit when jobs spend most of their time running.
 
 In an interactive terminal, live bars show completed/total workflow tasks, conditions, batches, questions, keywords
-or grouped sessions.
+or grouped sessions. Vast runs also show tokens generated in the current batch against the configured token limit.
+That limit is a maximum, not a prediction: a batch may finish before the bar reaches 100%. The token count is
+generation steps for the batch, not a sum across questions. The same token bar is available with `--backend local`.
 Workflow tasks are the listed steps for each constraint, including completed steps reused on a resumed run.
 The final completed/total task count is printed after the run.
 NDIF status stays with the bars while its log messages appear above them. Counts advance when a batch or request
 finishes, not while it is queued or running. Redirected output uses plain progress messages instead.
+Vast starts an interactive SSH terminal for these bars only when stdin, stdout and stderr are terminals. An existing
+remote process must be stopped, recovered as described above, and restarted to use updated progress displays.
 
 Alternatively, run individual steps with the **same options on every command**:
 
