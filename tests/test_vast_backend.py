@@ -62,6 +62,11 @@ class VastBackendTests(unittest.TestCase):
         self.assertEqual(command[command.index("--batch") + 1], "2")
         self.assertEqual(command[command.index("--gpus") + 1], "4")
         self.assertNotIn("--vast-instance", command)
+        args.engine = "vllm"
+        vllm_spec = experiments.config(argparse.Namespace(**{**vars(args), "constraint": "lowercase_thinking"}))
+        self.assertNotEqual(experiments.experiment_dir(spec), experiments.experiment_dir(vllm_spec))
+        command = vast_backend.experiment_arguments(args)
+        self.assertEqual(command[command.index("--engine") + 1], "vllm")
 
     def test_local_execution_passes_remote_false(self):
         with patch.object(experiments, "LOCAL_EXECUTION", True):
@@ -89,6 +94,91 @@ class VastBackendTests(unittest.TestCase):
                     command = run.call_args.args[0]
                     self.assertEqual("-t" in command, all(is_tty))
                     self.assertEqual(command[-2], "root@host")
+
+    def test_vast_activates_non_executable_environment(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            activate = root / "activate"
+            activate.write_text("export VAST_TEST_ACTIVATED=yes\n")
+            activate.chmod(0o644)
+            marker = root / "activated"
+            python = root / "python"
+            python.write_text(f'#!/bin/sh\nprintf "%s" "$VAST_TEST_ACTIVATED" > {marker}\n')
+            python.chmod(0o755)
+            args = argparse.Namespace(command="all", model="llama31", constraint=["lowercase_thinking"],
+                                      datasets=["mmlu_pro"], train=1, dev=1, test=1, seed=1, thinking_limit=100,
+                                      calibration_limit=100, batch=2, session_batches=1, keyword_donors=1, gpus=1,
+                                      full_layer_sweep=False, only=None, vast_instance="123", vast_python=str(python),
+                                      vast_workdir=str(root), vast_recover=False)
+            run = subprocess.run
+
+            def launch(command, check):
+                remote = command[-1].replace("/venv/main/bin/activate", str(activate))
+                return run(["/bin/sh", "-c", remote], check=check)
+
+            with patch.object(vast_backend, "ssh_address", return_value=("root@host", 1234)), \
+                 patch.object(vast_backend, "remote_command"), patch.object(vast_backend, "rsync"), \
+                 patch.object(vast_backend, "retrieve"), \
+                 patch.object(vast_backend.subprocess, "run", side_effect=launch):
+                vast_backend.run_vast(args, args.constraint)
+            self.assertEqual(marker.read_text(), "yes")
+
+    def test_vllm_uses_installed_environment_unless_python_is_explicit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            marker = root / "selected"
+            auto = root / "auto-python"
+            explicit = root / "explicit-python"
+            for path, label in ((auto, "auto"), (explicit, "explicit")):
+                path.write_text(f'#!/bin/sh\nif [ "$1" = "-c" ]; then exit 0; fi\n'
+                                f'printf "{label}" > {marker}\n')
+                path.chmod(0o755)
+            args = argparse.Namespace(command="all", model="qwen3", constraint=["lowercase_thinking"],
+                                      datasets=["mmlu_pro"], train=1, dev=1, test=1, seed=1, thinking_limit=100,
+                                      calibration_limit=100, batch=2, session_batches=1, keyword_donors=1, gpus=1,
+                                      full_layer_sweep=False, only=None, engine="vllm", vast_instance="123",
+                                      vast_python=None, vast_workdir=str(root), vast_recover=False)
+            run = subprocess.run
+
+            def launch(command, check):
+                remote = command[-1].replace("/workspace/cot-steering-vllm-env/bin/python", str(auto))
+                remote = remote.replace("/venv/main/bin/activate", str(root / "absent"))
+                return run(["/bin/sh", "-c", remote], check=check)
+
+            with patch.object(vast_backend, "ssh_address", return_value=("root@host", 1234)), \
+                 patch.object(vast_backend, "remote_command"), patch.object(vast_backend, "rsync"), \
+                 patch.object(vast_backend, "retrieve"), \
+                 patch.object(vast_backend.subprocess, "run", side_effect=launch):
+                vast_backend.run_vast(args, args.constraint)
+                self.assertEqual(marker.read_text(), "auto")
+                args.vast_python = str(explicit)
+                vast_backend.run_vast(args, args.constraint)
+                self.assertEqual(marker.read_text(), "explicit")
+
+    def test_vllm_missing_from_selected_python_reports_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            python = root / "python"
+            python.write_text("#!/bin/sh\nexit 1\n")
+            python.chmod(0o755)
+            args = argparse.Namespace(command="all", model="qwen3", constraint=["lowercase_thinking"],
+                                      datasets=["mmlu_pro"], train=1, dev=1, test=1, seed=1, thinking_limit=100,
+                                      calibration_limit=100, batch=2, session_batches=1, keyword_donors=1, gpus=1,
+                                      full_layer_sweep=False, only=None, engine="vllm", vast_instance="123",
+                                      vast_python=str(python), vast_workdir=str(root), vast_recover=False)
+            run = subprocess.run
+
+            def launch(command, check):
+                result = run(["/bin/sh", "-c", command[-1]], capture_output=True, text=True)
+                self.assertIn("vLLM is not installed in the selected Python", result.stderr)
+                result.check_returncode()
+
+            with patch.object(vast_backend, "ssh_address", return_value=("root@host", 1234)), \
+                 patch.object(vast_backend, "remote_command"), patch.object(vast_backend, "rsync"), \
+                 patch.object(vast_backend, "retrieve"), \
+                 patch.object(vast_backend.subprocess, "run", side_effect=launch):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    vast_backend.run_vast(args, args.constraint)
 
     def test_existing_checkpoint_is_uploaded_and_new_checkpoint_retrieved(self):
         args = argparse.Namespace(command="all", model="llama31", constraint=["lowercase_thinking"],
@@ -130,6 +220,7 @@ class VastBackendTests(unittest.TestCase):
                 self.assertEqual((workspace / root / "existing.jsonl").read_text(), "existing")
                 self.assertIn("--backend local", command[-1])
                 self.assertIn("--gpus 2", command[-1])
+                self.assertIn(". /venv/main/bin/activate", command[-1])
                 (workspace / root / "new.jsonl").write_text("new")
                 return subprocess.CompletedProcess(command, 0)
 

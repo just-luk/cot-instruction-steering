@@ -54,6 +54,8 @@ def experiment_arguments(args):
         result.append("--full-layer-sweep")
     if args.only:
         result.extend(["--only", *args.only])
+    if getattr(args, "engine", "transformers") == "vllm":
+        result.extend(["--engine", "vllm"])
     return result
 
 
@@ -110,7 +112,10 @@ def run_vast(args, constraints):
         remote_command(ssh, "mkdir", "-p", str(Path(workdir).parent))
         remote_command(ssh, "mkdir", "-p", workdir)
         remote_command(ssh, "mkdir", "-p", f"{workdir}/CoTControl/CoT-Control-QA/datasets")
-        for file in ("experiments.py", "common.py", "ndif_backend.py", "requirements.txt"):
+        files = ["experiments.py", "common.py", "ndif_backend.py", "requirements.txt"]
+        if getattr(args, "engine", "transformers") == "vllm":
+            files.append("vllm_backend.py")
+        for file in files:
             rsync(port, ROOT / file, f"{host}:{workdir}/")
         qa = ROOT / "CoTControl" / "CoT-Control-QA"
         for file in sorted(qa.glob("*.py")):
@@ -123,7 +128,23 @@ def run_vast(args, constraints):
                 rsync(port, f"{ROOT / root}/", f"{host}:{workdir}/{root}/")
         command = ["cd", workdir]
         # The command is assembled from shell-quoted arguments; no local shell is used.
-        remote = f"{shlex.join(command)} && {shlex.join([args.vast_python, 'experiments.py', *experiment_arguments(args)])}"
+        activate = "if [ -f /venv/main/bin/activate ]; then . /venv/main/bin/activate; fi"
+        is_vllm = getattr(args, "engine", "transformers") == "vllm"
+        if is_vllm and args.vast_python is None:
+            select_python = ("if [ -x /workspace/cot-steering-vllm-env/bin/python ]; then "
+                             "VAST_PYTHON=/workspace/cot-steering-vllm-env/bin/python; "
+                             "else VAST_PYTHON=python3; fi && ")
+            python = '"$VAST_PYTHON"'
+        else:
+            select_python = ""
+            python = shlex.quote(args.vast_python or "python3")
+        preflight = ""
+        if is_vllm:
+            preflight = (f"if ! {python} -c 'import vllm'; then "
+                         "echo 'vLLM is not installed in the selected Python; "
+                         "install requirements-vllm.txt or specify --vast-python.' >&2; exit 1; fi && ")
+        arguments = shlex.join(["experiments.py", *experiment_arguments(args)])
+        remote = f"{shlex.join(command)} && {activate} && {select_python}{preflight}{python} {arguments}"
         interactive = sys.stdin.isatty() and sys.stdout.isatty() and sys.stderr.isatty()
         run_ssh = [ssh[0], "-t", *ssh[1:]] if interactive else ssh
         try:

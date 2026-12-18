@@ -1,0 +1,2 @@
+-r requirements.txt
+nnsight[vllm]>=0.8,<0.9

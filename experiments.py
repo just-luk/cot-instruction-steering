@@ -10,7 +10,7 @@ import logging
 import random
 import re
 import sys
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from functools import lru_cache
 from pathlib import Path
 
@@ -31,9 +31,13 @@ from ndif_backend import (answer_logits, answer_logits_grouped, collect_ab_vecto
 from run_cceval import create_prompt_for_sample, get_control_value, load_evaluation_data
 
 LOCAL_EXECUTION = False
+VLLM_EXECUTION = False
 
 
 def execute(fn, *args, **kwargs):
+    if VLLM_EXECUTION:
+        import vllm_backend
+        fn = getattr(vllm_backend, fn.__name__)
     if LOCAL_EXECUTION:
         kwargs["remote"] = False
     return fn(*args, **kwargs)
@@ -223,12 +227,15 @@ def split_questions(datasets, train, dev, test, seed):
 
 
 def config(args):
-    return {"version": 3 if args.model == "llama31" else 2,
+    spec = {"version": 3 if args.model == "llama31" else 2,
             "model": MODELS[args.model], "adapter": args.model, "constraint": args.constraint,
             "datasets": args.datasets, "train": args.train, "dev": args.dev, "test": args.test,
             "seed": args.seed, "thinking_limit": args.thinking_limit,
             "calibration_limit": args.calibration_limit, "batch": args.batch,
             "keyword_donors": args.keyword_donors}
+    if getattr(args, "engine", "transformers") == "vllm":
+        spec["engine"] = "vllm"
+    return spec
 
 
 def experiment_dir(spec):
@@ -253,6 +260,21 @@ def load_model(adapter, local=False, gpus=1):
         if devices != {str(i) for i in range(gpus)}:
             raise RuntimeError(f"Model was not placed entirely on all {gpus} GPUs: {device_map}")
         print(f"Model device map: {device_map}", flush=True)
+    tokenizer = model.tokenizer
+    tokenizer.padding_side = "left"
+    if tokenizer.pad_token_id is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    return tokenizer, model
+
+
+def load_vllm_model(adapter, gpus, max_tokens):
+    from nnsight.modeling.vllm import VLLM
+    if not torch.cuda.is_available() or torch.cuda.device_count() < gpus:
+        raise RuntimeError(f"vLLM execution requires {gpus} visible CUDA GPU(s)")
+    tap = "model.language_model.layers.*.output" if adapter == "gemma4" else "model.layers.*.output"
+    context_limit = max_tokens + 8192
+    model = VLLM(MODELS[adapter], dispatch=True, tensor_parallel_size=gpus,
+                 max_model_len=context_limit, max_num_batched_tokens=context_limit, taps=[tap])
     tokenizer = model.tokenizer
     tokenizer.padding_side = "left"
     if tokenizer.pad_token_id is None:
@@ -470,7 +492,7 @@ def build_records(tokenizer, model, questions, mode, spec, vec=None, layer=None,
         options = {"gemma": spec["adapter"] == "gemma4", "steering": steering,
                    "strength": strength, "adaptive": adaptive}
         token_progress = GenerationProgress(progress, kwargs["max_new_tokens"]) if (
-            jobs and LOCAL_EXECUTION and progress is not None) else None
+            jobs and LOCAL_EXECUTION and not VLLM_EXECUTION and progress is not None) else None
         generation_kwargs = {**kwargs, "streamer": token_progress} if token_progress is not None else kwargs
         try:
             if len(jobs) == 1:
@@ -781,10 +803,12 @@ def main():
     ap.add_argument("--only", nargs="+")
     ap.add_argument("--backend", choices=("ndif", "vast", "local"), default="ndif",
                     help="NDIF, an existing Vast.ai instance, or this machine's CUDA GPU")
+    ap.add_argument("--engine", choices=("transformers", "vllm"), default="transformers",
+                    help="local execution engine (vLLM requires the optional vLLM environment)")
     ap.add_argument("--gpus", type=int, choices=(1, 2, 4), default=1,
                     help="number of GPUs for local or Vast execution (default: 1)")
     ap.add_argument("--vast-instance", help="existing Vast.ai instance ID")
-    ap.add_argument("--vast-python", default="python3", help="Python executable on the instance")
+    ap.add_argument("--vast-python", help="Python executable on the instance")
     ap.add_argument("--vast-workdir", help="absolute remote workspace path (required for recovery)")
     ap.add_argument("--vast-recover", action="store_true", help="only retrieve a previously launched workspace")
     args = ap.parse_args()
@@ -804,6 +828,8 @@ def main():
         ap.error("keywords requires --constraint word_suppression")
     if args.backend == "ndif" and args.gpus != 1:
         ap.error("--gpus applies only to local and Vast execution")
+    if args.backend == "ndif" and args.engine == "vllm":
+        ap.error("--engine vllm requires --backend local or vast")
     if args.backend == "vast":
         if not args.vast_instance:
             ap.error("--backend vast requires --vast-instance")
@@ -812,11 +838,13 @@ def main():
         from vast_backend import run_vast
         run_vast(args, constraints)
         return
-    if args.vast_instance or args.vast_workdir or args.vast_recover or args.vast_python != "python3":
+    if args.vast_instance or args.vast_workdir or args.vast_recover or args.vast_python not in (None, "python3"):
         ap.error("Vast options require --backend vast")
 
     @lru_cache(maxsize=1)
     def get_model():
+        if args.engine == "vllm":
+            return load_vllm_model(args.model, args.gpus, max(args.thinking_limit, args.calibration_limit))
         if args.backend == "local":
             return (load_model(args.model, local=True, gpus=args.gpus)
                     if args.gpus > 1 else load_model(args.model, local=True))
@@ -831,11 +859,13 @@ def main():
                 commands.append("keywords")
             commands.extend(["dev", "select", "test", "report"])
         workflow.extend((constraint, command) for command in commands)
-    global LOCAL_EXECUTION
+    global LOCAL_EXECUTION, VLLM_EXECUTION
     previous_execution = LOCAL_EXECUTION
+    previous_vllm = VLLM_EXECUTION
     LOCAL_EXECUTION = args.backend == "local"
+    VLLM_EXECUTION = args.engine == "vllm"
     try:
-        with progress_display() as progress:
+        with (nullcontext(None) if VLLM_EXECUTION else progress_display()) as progress:
             for constraint, command in track(
                     workflow, progress, f"Workflow {args.model}",
                     describe=lambda step: f"{args.model} / {step[0]} / {step[1]}"):
@@ -845,6 +875,7 @@ def main():
             print(f"Completed {len(workflow)}/{len(workflow)} tasks", flush=True)
     finally:
         LOCAL_EXECUTION = previous_execution
+        VLLM_EXECUTION = previous_vllm
 
 
 def run_command(args, ap, get_model, resume=False, progress=None):

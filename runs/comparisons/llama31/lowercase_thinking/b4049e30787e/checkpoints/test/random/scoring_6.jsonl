@@ -1,3 +1,0 @@
-{"checkpoint_sha256": "94b1ae85e28c8e7955e70645f036ffc298713710196905f937b463f7936276ed", "records_sha256": "0256bb4df349e3ea75dbdf26993ea68fa2d7a0a745fe31919030f5c1588cb99b"}
-{"qid": "mmlu_pro:160", "pred_letter": "I", "correct": true}
-{"qid": "mmlu_pro:0", "pred_letter": "B", "correct": false}

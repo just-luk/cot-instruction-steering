@@ -179,6 +179,21 @@ packages in `requirements.txt`. Use compatible nnsight, transformers and PyTorch
 Hugging Face access **on the instance** for gated models; credentials are not copied by this command.
 For Llama 3.1 the instance must have access to `meta-llama/Llama-3.1-8B-Instruct`.
 
+To use the experimental vLLM engine, install `requirements-vllm.txt` in a separate Python environment on the
+instance. The launcher automatically uses `/workspace/cot-steering-vllm-env/bin/python` when it exists;
+otherwise it uses the default Python. Use `--vast-python` to select a different environment explicitly:
+
+```bash
+python experiments.py all --backend vast --engine vllm --vast-instance YOUR_INSTANCE_ID \
+  --vast-python /path/to/vllm-env/bin/python --model qwen3 --constraint lowercase_thinking
+```
+
+vLLM runs start from fresh calibration and use a separate experiment directory from Transformers runs.
+Use the same `--engine vllm` and other options when resuming or recovering. vLLM requires a compatible NVIDIA
+driver, enough GPU memory, and access to the model. The number of GPUs is set with `--gpus`. Per-keyword vectors
+are generated one request at a time; grouped sessions are processed sequentially. Results and sampling can differ
+from Transformers. The vLLM integration has not yet been validated end-to-end on the full comparison models.
+
 For the existing default Llama run, first stop the NDIF command and then run:
 
 ```bash
@@ -191,7 +206,8 @@ Use `--gpus 4` to split across the first four visible GPUs instead. All requeste
 Multi-GPU execution requires `accelerate` (included in `requirements.txt`) and stops if the weights cannot be
 placed entirely on all requested GPUs. It reserves some GPU memory for generation,
 but long responses may still run out of memory. Splitting layers is not guaranteed to be faster than one GPU.
-Install the updated requirements on the instance with `python -m pip install -r requirements.txt` before starting.
+Install the updated requirements on the instance with `/venv/main/bin/python -m pip install -r requirements.txt`
+before starting. The Vast launcher activates `/venv/main` automatically when that environment exists.
 The same flag works with `--backend local`; it is not an NDIF setting.
 
 Use the original options if they differed from the defaults; the backend is not part of the experiment hash.
