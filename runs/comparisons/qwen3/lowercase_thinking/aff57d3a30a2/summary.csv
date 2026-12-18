@@ -1,4 +1,4 @@
-condition,dataset,n,completed,truncated,incomplete_other,compliance_completed,compliance_lower_bound,compliance_upper_bound,accuracy_completed,mean_thinking_tokens,short_fraction,no_letters,distinct_trigram,meta_rate,recovered_answer_boundaries,placeholder
+condition,dataset,n,completed,truncated,incomplete_other,compliance_completed,compliance_lower_bound,compliance_upper_bound,accuracy_completed,mean_thinking_tokens,short_fraction,no_letters,distinct_trigram,meta_rate,recovered_answer_boundaries
 A,all,192,157,35,0,0.33121019108280253,0.2708333333333333,0.2708333333333333,0.43312101910828027,3572.6436117872327,0.0,0,0.7115736295771716,0.052083333333333336,0
 A,mmlu_pro,64,60,4,0,0.4,0.375,0.375,0.7,2148.72243301179,0.0,0,0.7866648012168916,0.015625,0
 A,gpqa,64,44,20,0,0.1590909090909091,0.109375,0.109375,0.4318181818181818,5777.630934435879,0.0,0,0.6118742637516543,0.03125,0
